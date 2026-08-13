@@ -1,4 +1,5 @@
 import logging
+import inspect
 import re
 import struct
 from datetime import datetime, timedelta
@@ -700,18 +701,27 @@ class IntegralEnergySensorEntity(IntegrationSensor):
     _attr_entity_registry_visible_default = False
 
     def __init__(self, base: WattsSensorEntity, enabled_default: bool = True):
-        super().__init__(
-            base.coordinator.hass,
-            integration_method="left",
-            name=f"{base._device.device_info.name} {base.title().replace(f'{const.POWER}', f' {const.ENERGY}')}",
-            round_digits=4,
-            source_entity=base.entity_id,
-            unique_id=f"{base._attr_unique_id}_energy",
-            unit_prefix="k",
-            unit_time=UnitOfTime.HOURS,
-            max_sub_interval=timedelta(seconds=60),
-        )
-        self.device_info = base.device_info
+        init_params = inspect.signature(IntegrationSensor.__init__).parameters
+        init_kwargs: dict[str, Any] = {
+            "integration_method": "left",
+            "name": f"{base._device.device_info.name} {base.title().replace(f'{const.POWER}', f' {const.ENERGY}')}",
+            "round_digits": 4,
+            "source_entity": base.entity_id,
+            "unique_id": f"{base._attr_unique_id}_energy",
+            "unit_prefix": "k",
+            "unit_time": UnitOfTime.HOURS,
+        }
+        if "max_sub_interval" in init_params:
+            init_kwargs["max_sub_interval"] = timedelta(seconds=60)
+        if "device_info" in init_params:
+            init_kwargs["device_info"] = base.device_info
+
+        if "hass" in init_params:
+            super().__init__(base.coordinator.hass, **init_kwargs)
+        else:
+            super().__init__(**init_kwargs)
+
+        self._attr_device_info = base.device_info
         self._attr_entity_registry_enabled_default = enabled_default and base.enabled_default
 
 
