@@ -15,7 +15,7 @@ from homeassistant.helpers.storage import Store
 
 from custom_components.ecoflow_cloud.api import EcoflowApiClient
 from custom_components.ecoflow_cloud.binary_sensor import MiscBinarySensorEntity
-from custom_components.ecoflow_cloud.button import EnabledButtonEntity
+from custom_components.ecoflow_cloud.button import EnabledButtonEntity, RefreshStateButtonEntity
 from custom_components.ecoflow_cloud.devices import BaseDevice, const
 from custom_components.ecoflow_cloud.number import (
     ChargingPowerEntity,
@@ -447,6 +447,7 @@ class SmartHomePanel(BaseDevice):
 
     def buttons(self, client: EcoflowApiClient) -> list[ButtonEntity]:
         return [
+            RefreshStateButtonEntity(client, self),
             EnabledButtonEntity(
                 client, self, "'rtcUpdate'", "Update Real-Time Clock",
                 lambda value: {

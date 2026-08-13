@@ -34,6 +34,23 @@ class DisabledButtonEntity(BaseButtonEntity):
             self.send_set_message(0, self.command_dict(0))
 
 
+class RefreshStateButtonEntity(ButtonEntity, EcoFlowAbstractEntity):
+    def __init__(self, client: EcoflowApiClient, device):
+        super().__init__(client, device, "Refresh State", "refresh_state")
+        self._attr_entity_registry_enabled_default = True
+        self._attr_entity_registry_visible_default = True
+        self._attr_icon = "mdi:refresh"
+
+    async def async_press(self) -> None:
+        sn = self._device.device_info.sn
+        _LOGGER.info("Requesting EcoFlow state refresh for %s", sn)
+        try:
+            await self._client.quota_all(sn)
+            await self._device.coordinator.async_request_refresh()
+        except Exception as err:
+            _LOGGER.warning("EcoFlow state refresh failed for %s: %s", sn, err)
+
+
 class ReconnectButtonEntity(ButtonEntity, EcoFlowAbstractEntity):
     def __init__(self, client: EcoflowApiClient, device):
         super().__init__(client, device, "Reconnect", "reconnect")
