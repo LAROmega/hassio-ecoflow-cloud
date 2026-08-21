@@ -595,7 +595,7 @@ class StatusSensorEntity(SensorEntity, EcoFlowAbstractDataEntity):  # type: igno
         if self._poll_when_silent and status == OnlineStatus.ASSUME_OFFLINE:
             if (dt.utcnow() - self._last_poll).total_seconds() >= self._tracker.assume_offline_sec:
                 self.hass.async_create_background_task(
-                    self._client.quota_all(self._device.device_info.sn),
+                    self._async_quota_all_and_refresh(),
                     f"get quota {self._device.device_info.sn}",
                 )
                 self._last_poll = dt.utcnow()
@@ -607,7 +607,8 @@ class StatusSensorEntity(SensorEntity, EcoFlowAbstractDataEntity):  # type: igno
         if self._scheduled_refresh_sec is not None:
             if (dt.utcnow() - self._last_scheduled).total_seconds() > self._scheduled_refresh_sec:
                 self.hass.async_create_background_task(
-                    self._client.quota_all(self._device.device_info.sn), "get quota"
+                    self._async_quota_all_and_refresh(),
+                    f"get quota {self._device.device_info.sn}",
                 )
                 self._last_scheduled = dt.utcnow()
                 self._poll_count += 1
@@ -636,6 +637,10 @@ class StatusSensorEntity(SensorEntity, EcoFlowAbstractDataEntity):  # type: igno
 
     async def _async_reconnect_mqtt(self) -> None:
         await self.hass.async_add_executor_job(self._client.mqtt_client.reconnect)
+
+    async def _async_quota_all_and_refresh(self) -> None:
+        await self._client.quota_all(self._device.device_info.sn)
+        await self._device.coordinator.async_request_refresh()
 
     def _format_age(self, timestamp: datetime | None) -> str | None:
         if timestamp is None:
