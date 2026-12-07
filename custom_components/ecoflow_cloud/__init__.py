@@ -1,13 +1,19 @@
-from typing import Any
-from custom_components.ecoflow_cloud.api import EcoflowApiClient
 import logging
-from typing import Final
+from typing import Any, Final
 
+import aiohttp
+from homeassistant.components.diagnostics import async_redact_data
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant
-from homeassistant.exceptions import ConfigEntryNotReady
+from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady
 from homeassistant.helpers import entity_registry as er
+
+from custom_components.ecoflow_cloud.api import (
+    EcoflowApiClient,
+    EcoflowAuthException,
+    EcoflowException,
+)
 
 from . import _preload_proto  # noqa: F401 # pyright: ignore[reportUnusedImport]
 from .device_data import DeviceData, DeviceOptions
@@ -15,7 +21,7 @@ from .device_data import DeviceData, DeviceOptions
 _LOGGER = logging.getLogger(__name__)
 
 ECOFLOW_DOMAIN = "ecoflow_cloud"
-CONFIG_VERSION = 12
+CONFIG_VERSION = 13
 
 _PLATFORMS = {
     Platform.BINARY_SENSOR,
@@ -46,6 +52,7 @@ CONF_API_HOST: Final = "api_host"
 CONF_ACCESS_KEY: Final = "access_key"
 CONF_SECRET_KEY: Final = "secret_key"
 CONF_GROUP: Final = "group"
+CONF_TO_REDACT: Final = {CONF_USERNAME, CONF_PASSWORD, CONF_ACCESS_KEY, CONF_SECRET_KEY}
 CONF_DEVICE_LIST: Final = "devices_list"
 CONF_ENTRY_ID: Final = "entry_id"
 
@@ -60,12 +67,16 @@ OPTS_POWER_STEP: Final = "power_step"
 OPTS_REFRESH_PERIOD_SEC: Final = "refresh_period_sec"
 OPTS_ASSUME_OFFLINE_SEC: Final = "assume_offline_sec"
 OPTS_VERBOSE_STATUS_MODE: Final = "verbose_status_mode"
+OPTS_RESET_SENSORS_ON_OFFLINE: Final = "reset_sensors_on_offline"
+OPTS_ENERGY_UPDATE_INTERVAL_SEC: Final = "energy_update_interval_sec"
 OPTS_ACK_TIMEOUT_SEC: Final = "ack_timeout_sec"
 OPTS_ACK_RETRIES: Final = "ack_retries"
 OPTS_ACK_RETRY_DELAY_SEC: Final = "ack_retry_delay_sec"
 
 DEFAULT_REFRESH_PERIOD_SEC: Final = 5
 DEFAULT_ASSUME_OFFLINE_SEC: Final = 300  # 5 minutes
+DEFAULT_RESET_SENSORS_ON_OFFLINE: Final = True
+DEFAULT_ENERGY_UPDATE_INTERVAL_SEC: Final = 0  # 0 = write on every source update
 DEFAULT_ACK_TIMEOUT_SEC: Final = 10
 DEFAULT_ACK_RETRIES: Final = 1
 DEFAULT_ACK_RETRY_DELAY_SEC: Final = 2
@@ -179,14 +190,32 @@ async def async_migrate_entry(hass: HomeAssistant, config_entry: ConfigEntry):
         updated = hass.config_entries.async_update_entry(config_entry, version=11)
         _LOGGER.info("Config entries updated to version %d", config_entry.version)
 
-    if config_entry.version == 11:
-        new_options = dict(config_entry.options)
-        for sn, device_options in new_options[CONF_DEVICE_LIST].items():
-            device_options[OPTS_ACK_TIMEOUT_SEC] = DEFAULT_ACK_TIMEOUT_SEC
-            device_options[OPTS_ACK_RETRIES] = DEFAULT_ACK_RETRIES
-            device_options[OPTS_ACK_RETRY_DELAY_SEC] = DEFAULT_ACK_RETRY_DELAY_SEC
+    if config_entry.version in (11, 12):
+        # Fork entries at version 12 may still need the upstream solar entity migration.
+        # River 2 / River 2 Max solar sensors moved off inv.dcIn*, which stays at 0
+        # on these devices, onto the live mppt.* telemetry.
+        if CONF_ACCESS_KEY not in config_entry.data:
+            for sn, device_info in config_entry.data[CONF_DEVICE_LIST].items():
+                if device_info[CONF_DEVICE_TYPE] not in ("RIVER_2", "RIVER_2_MAX"):
+                    continue
 
-        updated = hass.config_entries.async_update_entry(config_entry, version=12, options=new_options)
+                for old_key, new_key in (("inv-dcInAmp", "mppt-inAmp"), ("inv-dcInVol", "mppt-inVol")):
+                    migrated = _migrate_entity_unique_id(
+                        hass,
+                        Platform.SENSOR,
+                        f"ecoflow-{sn}-{old_key}",
+                        f"ecoflow-{sn}-{new_key}",
+                    )
+                    if migrated:
+                        _LOGGER.info("Migrated %s entity unique ID to %s for %s", old_key, new_key, sn)
+
+        new_options = dict(config_entry.options)
+        new_options[CONF_DEVICE_LIST] = {
+            sn: {OPTS_RESET_SENSORS_ON_OFFLINE: DEFAULT_RESET_SENSORS_ON_OFFLINE, **device_options}
+            for sn, device_options in config_entry.options[CONF_DEVICE_LIST].items()
+        }
+
+        updated = hass.config_entries.async_update_entry(config_entry, version=13, options=new_options)
         _LOGGER.info("Config entries updated to version %d", config_entry.version)
 
     return updated
@@ -195,19 +224,22 @@ async def async_migrate_entry(hass: HomeAssistant, config_entry: ConfigEntry):
 def extract_devices(entry: ConfigEntry) -> dict[str, DeviceData]:
     result = dict[str, DeviceData]()
     for sn, data in entry.data[CONF_DEVICE_LIST].items():
+        options = entry.options[CONF_DEVICE_LIST][sn]
         result[sn] = DeviceData(
             sn,
             data[CONF_DEVICE_NAME],
             data[CONF_DEVICE_TYPE],
             DeviceOptions(
-                entry.options[CONF_DEVICE_LIST][sn][OPTS_REFRESH_PERIOD_SEC],
-                entry.options[CONF_DEVICE_LIST][sn][OPTS_POWER_STEP],
-                entry.options[CONF_DEVICE_LIST][sn][OPTS_DIAGNOSTIC_MODE],
-                entry.options[CONF_DEVICE_LIST][sn][OPTS_VERBOSE_STATUS_MODE],
-                entry.options[CONF_DEVICE_LIST][sn][OPTS_ASSUME_OFFLINE_SEC],
-                entry.options[CONF_DEVICE_LIST][sn][OPTS_ACK_TIMEOUT_SEC],
-                entry.options[CONF_DEVICE_LIST][sn][OPTS_ACK_RETRIES],
-                entry.options[CONF_DEVICE_LIST][sn][OPTS_ACK_RETRY_DELAY_SEC],
+                options[OPTS_REFRESH_PERIOD_SEC],
+                options[OPTS_POWER_STEP],
+                options[OPTS_DIAGNOSTIC_MODE],
+                options[OPTS_VERBOSE_STATUS_MODE],
+                options[OPTS_ASSUME_OFFLINE_SEC],
+                options[OPTS_RESET_SENSORS_ON_OFFLINE],
+                options.get(OPTS_ENERGY_UPDATE_INTERVAL_SEC, DEFAULT_ENERGY_UPDATE_INTERVAL_SEC),
+                options.get(OPTS_ACK_TIMEOUT_SEC, DEFAULT_ACK_TIMEOUT_SEC),
+                options.get(OPTS_ACK_RETRIES, DEFAULT_ACK_RETRIES),
+                options.get(OPTS_ACK_RETRY_DELAY_SEC, DEFAULT_ACK_RETRY_DELAY_SEC),
             ),
             None,
             None,
@@ -224,7 +256,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
     if entry.version != CONFIG_VERSION:
         return False
 
-    _LOGGER.info("Setup entry %s (data = %s)", str(entry), str(entry.data))
+    _LOGGER.info("Setup entry %s (data = %s)", str(entry), async_redact_data(entry.data, CONF_TO_REDACT))
     api_client: EcoflowApiClient
     if ECOFLOW_DOMAIN not in hass.data:
         hass.data[ECOFLOW_DOMAIN] = {}
@@ -254,10 +286,18 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
     # Try to connect and authenticate
     try:
         await api_client.login()
-    except (ConnectionError, TimeoutError) as ex:
-        # Transient network issues - retry later
+    except (ConnectionError, TimeoutError, aiohttp.ClientError) as ex:
+        # Transient network issues - retry later. aiohttp's connector errors are not
+        # ConnectionError subclasses, so they need naming separately
         _LOGGER.warning("Failed to connect to EcoFlow API: %s", ex)
         raise ConfigEntryNotReady(f"Connection failed: {ex}") from ex
+    except EcoflowAuthException as ex:
+        # Ask the user for new credentials instead of retrying with the rejected ones
+        raise ConfigEntryAuthFailed(str(ex)) from ex
+    except EcoflowException as ex:
+        # Any other API error may well be transient - let HA retry with backoff
+        _LOGGER.warning("EcoFlow API login failed: %s", ex)
+        raise ConfigEntryNotReady(f"Login failed: {ex}") from ex
 
     # Fetch current device statuses from API
     try:
@@ -267,10 +307,15 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
         _LOGGER.warning("Failed to fetch device statuses: %s", ex)
         api_devices_map = None
 
-    for sn, device_data in devices_list.items():
+    for device_data in devices_list.values():
         device = api_client.configure_device(device_data, api_devices_map)
         device.configure(hass)
 
+    def request_reauth() -> None:
+        # called from the paho thread once EcoFlow rejects the MQTT credentials
+        hass.loop.call_soon_threadsafe(entry.async_start_reauth, hass)
+
+    api_client.on_auth_failure = request_reauth
     await hass.async_add_executor_job(api_client.start)
     hass.data[ECOFLOW_DOMAIN][entry.entry_id] = api_client
 

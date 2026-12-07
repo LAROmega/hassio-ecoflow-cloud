@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Mapping
 from copy import deepcopy
-from typing import Any, Dict
+from typing import Any
 
 import voluptuous as vol
+from homeassistant.components.diagnostics import async_redact_data
 from homeassistant.config_entries import (
     ConfigEntry,
     ConfigFlow,
@@ -29,28 +31,33 @@ from custom_components.ecoflow_cloud import (
     CONF_PASSWORD,
     CONF_SECRET_KEY,
     CONF_SELECT_DEVICE_KEY,
+    CONF_TO_REDACT,
     CONF_USERNAME,
     CONFIG_VERSION,
-    DEFAULT_ASSUME_OFFLINE_SEC,
     DEFAULT_ACK_RETRIES,
     DEFAULT_ACK_RETRY_DELAY_SEC,
     DEFAULT_ACK_TIMEOUT_SEC,
+    DEFAULT_ASSUME_OFFLINE_SEC,
+    DEFAULT_ENERGY_UPDATE_INTERVAL_SEC,
     DEFAULT_REFRESH_PERIOD_SEC,
+    DEFAULT_RESET_SENSORS_ON_OFFLINE,
     ECOFLOW_DOMAIN,
     OPTS_ACK_RETRIES,
     OPTS_ACK_RETRY_DELAY_SEC,
     OPTS_ACK_TIMEOUT_SEC,
     OPTS_ASSUME_OFFLINE_SEC,
     OPTS_DIAGNOSTIC_MODE,
+    OPTS_ENERGY_UPDATE_INTERVAL_SEC,
     OPTS_POWER_STEP,
     OPTS_REFRESH_PERIOD_SEC,
+    OPTS_RESET_SENSORS_ON_OFFLINE,
     OPTS_VERBOSE_STATUS_MODE,
     DeviceData,
     DeviceOptions,
     extract_devices,
 )
 
-from .api import EcoflowException
+from .api import EcoflowAuthException, EcoflowException
 from .devices import EcoflowDeviceInfo
 
 _LOGGER = logging.getLogger(__name__)
@@ -89,7 +96,7 @@ class EcoflowConfigFlow(ConfigFlow, domain=ECOFLOW_DOMAIN):
             _LOGGER.info(
                 ".. reconfigure: entry = %s, data = %s, options = %s ",
                 str(self.config_entry),
-                str(self.new_data),
+                async_redact_data(self.new_data, CONF_TO_REDACT),
                 str(self.new_options),
             )
             if self.hass.config_entries.async_update_entry(
@@ -104,13 +111,14 @@ class EcoflowConfigFlow(ConfigFlow, domain=ECOFLOW_DOMAIN):
             _LOGGER.info(
                 ".. create: entry = %s, data = %s, options = %s ",
                 str(self.config_entry),
-                str(self.new_data),
+                async_redact_data(self.new_data, CONF_TO_REDACT),
                 str(self.new_options),
             )
 
             from .devices.registry import device_support_sub_devices
 
-            for sn, device_data in self.new_data[CONF_DEVICE_LIST].items():
+            # iterate over a snapshot: the loop mutates new_data[CONF_DEVICE_LIST]
+            for sn, device_data in list(self.new_data[CONF_DEVICE_LIST].items()):
                 if device_data[CONF_DEVICE_TYPE] not in device_support_sub_devices:
                     # skip here all devices that do not support sub devices
                     continue
@@ -119,19 +127,35 @@ class EcoflowConfigFlow(ConfigFlow, domain=ECOFLOW_DOMAIN):
                 if not isinstance(self.auth, EcoflowPublicApiClient):
                     raise TypeError("Only public api is supported for devices with sub devices")
                 all_device_info = await self.auth.call_api("/device/quota/all", {"sn": sn})
-                for sub_device_type, sub_devices in all_device_info["data"].items():
-                    if not isinstance(sub_devices, dict):
+
+                # The "/device/quota/all" response for a Power Kit is a FLAT dict whose
+                # keys look like "<moduleType>.<moduleSn>.<field>"
+                # (e.g. "bp5000.M101Z3B4ZE5A0737.soc"), with scalar values. Aggregate
+                # keys such as "bmsTotal.<field>" carry no module serial. Older
+                # firmware/API returned a nested dict ({type: {sn: {...}}}); support both.
+                discovered: dict[str, str] = {}  # sub_device_sn -> sub_device_type
+                for key, value in all_device_info["data"].items():
+                    parts = key.split(".")
+                    if len(parts) >= 3:
+                        sub_device_type, sub_device_sn = parts[0], parts[1]
+                        discovered.setdefault(sub_device_sn, sub_device_type)
+                    elif isinstance(value, dict):
+                        # legacy nested shape: {sub_device_type: {sub_device_sn: {...}}}
+                        for sub_device_sn, item in value.items():
+                            if isinstance(item, (dict, list)):
+                                discovered.setdefault(sub_device_sn, key)
+
+                for sub_device_sn, sub_device_type in discovered.items():
+                    if sub_device_sn == sn:
+                        # some modules (e.g. "wireless") report under the parent's
+                        # serial; skip to avoid overwriting the parent device entry
                         continue
-                    for sub_device_sn, item in sub_devices.items():
-                        if not isinstance(item, (dict, list)):
-                            # skip all element that are simple
-                            continue
-                        self.new_data[CONF_DEVICE_LIST][sub_device_sn] = {
-                            CONF_DEVICE_NAME: f"{device_data[CONF_DEVICE_NAME]}.{sub_device_type}.{sub_device_sn}",
-                            CONF_DEVICE_TYPE: sub_device_type,
-                            CONF_PARENT_SN: sn,
-                        }
-                        self.new_options[CONF_DEVICE_LIST][sub_device_sn] = self.new_options[CONF_DEVICE_LIST][sn]
+                    self.new_data[CONF_DEVICE_LIST][sub_device_sn] = {
+                        CONF_DEVICE_NAME: f"{device_data[CONF_DEVICE_NAME]}.{sub_device_type}.{sub_device_sn}",
+                        CONF_DEVICE_TYPE: sub_device_type,
+                        CONF_PARENT_SN: sn,
+                    }
+                    self.new_options[CONF_DEVICE_LIST][sub_device_sn] = self.new_options[CONF_DEVICE_LIST][sn]
 
             return self.async_create_entry(
                 title=self.new_data[CONF_GROUP],
@@ -184,6 +208,55 @@ class EcoflowConfigFlow(ConfigFlow, domain=ECOFLOW_DOMAIN):
         self.set_current_config_entry(self.hass.config_entries.async_get_entry(self.context["entry_id"]))
         return await self.async_step_user()
 
+    async def async_step_reauth(self, entry_data: Mapping[str, Any] | None = None):
+        self.set_current_config_entry(self.hass.config_entries.async_get_entry(self.context["entry_id"]))
+        return await self.async_step_reauth_confirm()
+
+    async def async_step_reauth_confirm(self, user_input: dict[str, Any] | None = None):
+        public_api = CONF_ACCESS_KEY in self.new_data
+
+        # HA fills "name" from the entry title on newer cores; set it so older ones match
+        placeholders = {"name": self.new_data.get(CONF_GROUP, "")}
+
+        if not user_input:
+            return self.async_show_form(
+                step_id="reauth_confirm",
+                data_schema=self._schema_for(public_api),
+                description_placeholders=placeholders,
+            )
+
+        if public_api:
+            self._set_api_credentials(user_input)
+            self.auth = self._create_api_client()
+        else:
+            self._set_manual_credentials(user_input)
+            self.auth = self._create_manual_client()
+
+        errors: dict[str, str] = {}
+        try:
+            await self.auth.login()
+        except EcoflowAuthException as e:
+            errors["base"] = "invalid_access_key" if public_api else str(e)
+        except EcoflowException as e:
+            errors["base"] = str(e)
+        except Exception:  # pylint: disable=broad-except
+            _LOGGER.exception("Unexpected exception in reauth login action")
+            return self.async_abort(reason="unknown")
+
+        if errors:
+            return self.async_show_form(
+                step_id="reauth_confirm",
+                data_schema=self._schema_for(public_api),
+                errors=errors,
+                description_placeholders=placeholders,
+            )
+
+        # credentials only: the device list and its options stay as they were
+        self.hass.config_entries.async_update_entry(entry=self.config_entry, data=self.new_data)
+        # unconditional: the entry is in a failed state even when the data did not change
+        self.hass.config_entries.async_schedule_reload(self.config_entry.entry_id)
+        return self.async_abort(reason="reauth_successful")
+
     async def async_step_choose_type(self, user_input: dict[str, Any] | None = None):
         if self.config_entry:  # reconfig flow
             if CONF_ACCESS_KEY in self.config_entry.data:
@@ -194,32 +267,73 @@ class EcoflowConfigFlow(ConfigFlow, domain=ECOFLOW_DOMAIN):
         if not user_input:
             return self.async_show_menu(step_id="choose_type", menu_options=["api", "manual"])
 
-    async def async_step_manual(self, user_input: dict[str, Any] | None = None):
-        user_auth_schema = vol.Schema(
+    def _manual_schema(self) -> vol.Schema:
+        return vol.Schema(
             {
-                vol.Required(CONF_API_HOST, default="api.ecoflow.com"): str,
+                vol.Required(CONF_API_HOST, default=self.new_data.get(CONF_API_HOST, "api.ecoflow.com")): str,
                 vol.Required(CONF_USERNAME, default=self.new_data.get(CONF_USERNAME, "")): str,
                 vol.Required(CONF_PASSWORD, default=self.new_data.get(CONF_PASSWORD, "")): str,
             }
         )
 
-        if not user_input:
-            return self.async_show_form(step_id="manual", data_schema=user_auth_schema)
+    def _api_schema(self) -> vol.Schema:
+        return vol.Schema(
+            {
+                vol.Required(
+                    CONF_API_HOST, default=self.new_data.get(CONF_API_HOST, "api-e.ecoflow.com")
+                ): selector.SelectSelector(
+                    selector.SelectSelectorConfig(
+                        options=["api-e.ecoflow.com", "api-a.ecoflow.com"],
+                        mode=selector.SelectSelectorMode.DROPDOWN,
+                    ),
+                ),
+                vol.Required(CONF_ACCESS_KEY, default=self.new_data.get(CONF_ACCESS_KEY, "")): str,
+                vol.Required(CONF_SECRET_KEY, default=self.new_data.get(CONF_SECRET_KEY, "")): str,
+            }
+        )
 
+    def _schema_for(self, public_api: bool) -> vol.Schema:
+        return self._api_schema() if public_api else self._manual_schema()
+
+    def _set_manual_credentials(self, user_input: dict[str, Any]) -> None:
         self.new_data[CONF_API_HOST] = user_input.get(CONF_API_HOST)
         self.new_data[CONF_USERNAME] = user_input.get(CONF_USERNAME)
         self.new_data[CONF_PASSWORD] = user_input.get(CONF_PASSWORD)
 
+    def _set_api_credentials(self, user_input: dict[str, Any]) -> None:
+        self.new_data[CONF_API_HOST] = user_input.get(CONF_API_HOST)
+        # keys get pasted from the developer portal, often with stray whitespace that breaks the signature
+        self.new_data[CONF_ACCESS_KEY] = user_input.get(CONF_ACCESS_KEY, "").strip()
+        self.new_data[CONF_SECRET_KEY] = user_input.get(CONF_SECRET_KEY, "").strip()
+
+    def _create_manual_client(self):
         from .api.private_api import EcoflowPrivateApiClient
 
-        self.auth = EcoflowPrivateApiClient(
+        return EcoflowPrivateApiClient(
             self.new_data[CONF_API_HOST],
             self.new_data[CONF_USERNAME],
             self.new_data[CONF_PASSWORD],
             self.new_data[CONF_GROUP],
         )
 
-        errors: Dict[str, str] = {}
+    def _create_api_client(self):
+        from .api.public_api import EcoflowPublicApiClient
+
+        return EcoflowPublicApiClient(
+            self.new_data[CONF_API_HOST],
+            self.new_data[CONF_ACCESS_KEY],
+            self.new_data[CONF_SECRET_KEY],
+            self.new_data[CONF_GROUP],
+        )
+
+    async def async_step_manual(self, user_input: dict[str, Any] | None = None):
+        if not user_input:
+            return self.async_show_form(step_id="manual", data_schema=self._manual_schema())
+
+        self._set_manual_credentials(user_input)
+        self.auth = self._create_manual_client()
+
+        errors: dict[str, str] = {}
         try:
             await self.auth.login()
         except EcoflowException as e:  # pylint: disable=broad-except
@@ -229,7 +343,7 @@ class EcoflowConfigFlow(ConfigFlow, domain=ECOFLOW_DOMAIN):
             return self.async_abort(reason="unknown")
 
         if errors:
-            return self.async_show_form(step_id="manual", data_schema=user_auth_schema, errors=errors)
+            return self.async_show_form(step_id="manual", data_schema=self._manual_schema(), errors=errors)
 
         if self.config_entry:  # reconfig flow
             devices = extract_devices(self.config_entry)
@@ -287,45 +401,24 @@ class EcoflowConfigFlow(ConfigFlow, domain=ECOFLOW_DOMAIN):
             OPTS_ACK_TIMEOUT_SEC: DEFAULT_ACK_TIMEOUT_SEC,
             OPTS_ACK_RETRIES: DEFAULT_ACK_RETRIES,
             OPTS_ACK_RETRY_DELAY_SEC: DEFAULT_ACK_RETRY_DELAY_SEC,
+            OPTS_RESET_SENSORS_ON_OFFLINE: DEFAULT_RESET_SENSORS_ON_OFFLINE,
+            OPTS_ENERGY_UPDATE_INTERVAL_SEC: DEFAULT_ENERGY_UPDATE_INTERVAL_SEC,
         }
 
         return await self.update_or_create()
 
     async def async_step_api(self, user_input: dict[str, Any] | None = None):
-        api_keys_auth_schema = vol.Schema(
-            {
-                vol.Required(
-                    CONF_API_HOST, default=self.new_data.get(CONF_API_HOST, "api-e.ecoflow.com")
-                ): selector.SelectSelector(
-                    selector.SelectSelectorConfig(
-                        options=["api-e.ecoflow.com", "api-a.ecoflow.com"],
-                        mode=selector.SelectSelectorMode.DROPDOWN,
-                    ),
-                ),
-                vol.Required(CONF_ACCESS_KEY, default=self.new_data.get(CONF_ACCESS_KEY, "")): str,
-                vol.Required(CONF_SECRET_KEY, default=self.new_data.get(CONF_SECRET_KEY, "")): str,
-            }
-        )
-
         if not user_input:
-            return self.async_show_form(step_id="api", data_schema=api_keys_auth_schema)
+            return self.async_show_form(step_id="api", data_schema=self._api_schema())
 
-        self.new_data[CONF_API_HOST] = user_input.get(CONF_API_HOST)
-        self.new_data[CONF_ACCESS_KEY] = user_input.get(CONF_ACCESS_KEY)
-        self.new_data[CONF_SECRET_KEY] = user_input.get(CONF_SECRET_KEY)
+        self._set_api_credentials(user_input)
+        self.auth = self._create_api_client()
 
-        from .api.public_api import EcoflowPublicApiClient
-
-        self.auth = EcoflowPublicApiClient(
-            self.new_data[CONF_API_HOST],
-            self.new_data[CONF_ACCESS_KEY],
-            self.new_data[CONF_SECRET_KEY],
-            self.new_data[CONF_GROUP],
-        )
-
-        errors: Dict[str, str] = {}
+        errors: dict[str, str] = {}
         try:
             await self.auth.login()
+        except EcoflowAuthException:
+            errors["base"] = "invalid_access_key"
         except EcoflowException as e:  # pylint: disable=broad-except
             errors["base"] = str(e)
         except Exception:  # pylint: disable=broad-except
@@ -333,7 +426,8 @@ class EcoflowConfigFlow(ConfigFlow, domain=ECOFLOW_DOMAIN):
             return self.async_abort(reason="unknown")
 
         if errors:
-            return self.async_show_form(step_id="api", data_schema=api_keys_auth_schema, errors=errors)
+            # rebuilt, not reused: the schema defaults now carry the credentials just entered
+            return self.async_show_form(step_id="api", data_schema=self._api_schema(), errors=errors)
 
         if self.config_entry:  # reconfig flow
             devices = extract_devices(self.config_entry)
@@ -433,6 +527,8 @@ class EcoflowConfigFlow(ConfigFlow, domain=ECOFLOW_DOMAIN):
             OPTS_ACK_TIMEOUT_SEC: DEFAULT_ACK_TIMEOUT_SEC,
             OPTS_ACK_RETRIES: DEFAULT_ACK_RETRIES,
             OPTS_ACK_RETRY_DELAY_SEC: DEFAULT_ACK_RETRY_DELAY_SEC,
+            OPTS_RESET_SENSORS_ON_OFFLINE: DEFAULT_RESET_SENSORS_ON_OFFLINE,
+            OPTS_ENERGY_UPDATE_INTERVAL_SEC: DEFAULT_ENERGY_UPDATE_INTERVAL_SEC,
         }
 
         return await self.update_or_create()
@@ -454,7 +550,7 @@ class EcoflowOptionsFlow(OptionsFlow):
     def _ensure_devices_loaded(self) -> None:
         if not self.device_selector:
             self.devices = extract_devices(self.config_entry)
-            for _, device in self.devices.items():
+            for device in self.devices.values():
                 self.device_selector[f"{device.name} ({device.sn})"] = device
 
     async def async_step_init(self, user_input: dict[str, Any] | None = None):
@@ -490,11 +586,22 @@ class EcoflowOptionsFlow(OptionsFlow):
                         vol.Required(OPTS_ACK_TIMEOUT_SEC, default=device_options.ack_timeout_sec): int,
                         vol.Required(OPTS_ACK_RETRIES, default=device_options.ack_retries): int,
                         vol.Required(OPTS_ACK_RETRY_DELAY_SEC, default=device_options.ack_retry_delay_sec): int,
+                        vol.Required(
+                            OPTS_RESET_SENSORS_ON_OFFLINE,
+                            default=device_options.reset_sensors_on_offline,
+                        ): bool,
+                        vol.Required(
+                            OPTS_ENERGY_UPDATE_INTERVAL_SEC,
+                            default=device_options.energy_update_interval,
+                        ): vol.All(int, vol.Range(min=0)),
                     }
                 ),
             )
 
+        # Copy the nested device list too. A shallow copy edits the entry's live options in place, so HA
+        # compares the result to itself, sees no change, and neither saves the options nor reloads.
         new_options = {**self.config_entry.options}
+        new_options[CONF_DEVICE_LIST] = {**self.config_entry.options[CONF_DEVICE_LIST]}
         new_options[CONF_DEVICE_LIST][self.selected_device.sn] = {
             OPTS_POWER_STEP: user_input[OPTS_POWER_STEP],
             OPTS_REFRESH_PERIOD_SEC: user_input[OPTS_REFRESH_PERIOD_SEC],
@@ -504,6 +611,8 @@ class EcoflowOptionsFlow(OptionsFlow):
             OPTS_ACK_TIMEOUT_SEC: user_input[OPTS_ACK_TIMEOUT_SEC],
             OPTS_ACK_RETRIES: user_input[OPTS_ACK_RETRIES],
             OPTS_ACK_RETRY_DELAY_SEC: user_input[OPTS_ACK_RETRY_DELAY_SEC],
+            OPTS_RESET_SENSORS_ON_OFFLINE: user_input[OPTS_RESET_SENSORS_ON_OFFLINE],
+            OPTS_ENERGY_UPDATE_INTERVAL_SEC: user_input[OPTS_ENERGY_UPDATE_INTERVAL_SEC],
         }
 
         return self.async_create_entry(title="", data=new_options)

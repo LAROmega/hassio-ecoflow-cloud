@@ -4,10 +4,41 @@ DC_MODE_OPTIONS = {
     "Car Recharging": 2,
 }
 
+DC_MODE_LABELS = {code: label for label, code in DC_MODE_OPTIONS.items()}
+
 DC_ICONS = {
     "Auto": None,
     "MPPT": "mdi:solar-power",
     "DC": "mdi:current-dc",
+}
+
+# River 2 family FT307 MPPT/DC diagnostic bitmask. EcoFlow exposes these as
+# internal rail/input warnings; the integration keeps them diagnostic-only.
+FT307_FAULTS = {
+    1: {
+        "title": "DC input overvoltage",
+        "hint": "Input voltage is above the supported DC/solar range.",
+    },
+    2: {
+        "title": "DC input undervoltage",
+        "hint": "Input voltage is below the supported DC/solar range.",
+    },
+    4: {
+        "title": "DC input overcurrent",
+        "hint": "Input current is above the supported DC/solar range.",
+    },
+    8: {
+        "title": "DC input overtemperature",
+        "hint": "MPPT/DC input path reports overtemperature.",
+    },
+    16: {
+        "title": "DC input reverse polarity",
+        "hint": "Check DC input polarity before reconnecting the source.",
+    },
+    4096: {
+        "title": "No active DC input",
+        "hint": "Auxiliary idle/no-input warning; ignored when voltage/current/power are idle.",
+    },
 }
 
 SCREEN_TIMEOUT_OPTIONS = {
@@ -17,6 +48,19 @@ SCREEN_TIMEOUT_OPTIONS = {
     "1 min": 60,
     "5 min": 300,
     "30 min": 1800,
+}
+
+ENERGY_STRATEGY_OPTIONS = {
+    "Standard": 0,
+    "Self-Powered": 1,
+    "Scheduled": 2,
+    "TOU": 3,
+}
+
+AC_CHARGE_MODE_OPTIONS = {
+    "Auto": 1,
+    "Silent": 2,
+    "Custom": 0,
 }
 
 UNIT_TIMEOUT_OPTIONS = {
@@ -108,6 +152,11 @@ POWER_SUB_MODE_OPTIONS = {
     "Sleep": 1,
     "Eco": 2,
     "Manual": 3
+}
+
+TEMP_UNIT_OPTIONS = {
+    "Celsius": 0,
+    "Fahrenheit": 1
 }
 
 POWER_SUPPLY_PRIORITY_OPTIONS = {
@@ -234,12 +283,15 @@ SLAVE_N_BATTERY_LEVEL_SOC = "Slave %i Battery level SOC"
 MAX_CHARGE_LEVEL = "Max Charge Level"
 MIN_DISCHARGE_LEVEL = "Min Discharge Level"
 BACKUP_RESERVE_LEVEL = "Backup Reserve Level"
+BACKUP_RESERVE_SOC = "Backup Reserve SOC"
 AC_CHARGING_POWER = "AC Charging Power"
 SCREEN_TIMEOUT = "Screen Timeout"
 UNIT_TIMEOUT = "Unit Timeout"
 AC_TIMEOUT = "AC Timeout"
 DC_TIMEOUT = "DC (12V) Timeout"
 DC_CHARGE_CURRENT = "DC (12V) Charge Current"
+ENERGY_STRATEGY = "Energy Strategy"
+AC_CHARGE_MODE = "AC Charging Mode"
 GEN_AUTO_START_LEVEL = "Generator Auto Start Level"
 GEN_AUTO_STOP_LEVEL = "Generator Auto Stop Level"
 GEN_BAT_CHARGING_POWER = "Generator Battery Charging Power"
@@ -301,6 +353,7 @@ FAN_MODE = "Wind speed"
 MAIN_MODE = "Main mode"
 REMOTE_MODE = "Remote startup/shutdown"
 POWER_SUB_MODE = "Sub-mode"
+TEMP_UNIT = "Temperature unit"
 
 
 # Smart Meter
@@ -358,6 +411,7 @@ STREAM_POWER_GRID = "Power Grid" # power from smart meter or shelly
 STREAM_POWER_BATTERY = "Power Battery" # <0 discharge battery / >0 charge batterie
 STREAM_POWER_BATTERY_SOC = "Power Battery SOC" # <0 discharge battery / >0 charge batterie
 STREAM_BATTERY_LEVEL = "Battery Level"
+STREAM_CMS_BATTERY_LEVEL = "Battery Level (CMS)"
 STREAM_DESIGN_CAPACITY = "Design Capacity"
 STREAM_FULL_CAPACITY = "Full Capacity"
 STREAM_REMAIN_CAPACITY = "Remain Capacity"
@@ -373,6 +427,33 @@ STREAM_STR_OUT_POWER = "Out Power %s"
 STREAM_OPERATION_MODE_SELF_POWERED = "Operating mode - Self-powered"
 STREAM_OPERATION_MODE_AI_MODE = "Operating mode - AI Mode"
 STREAM_FEED_IN_CONTROL = "Feed-in control"
+
+# Stream Microinverter (BK-series, internal/App API)
+STREAM_GRID_CONNECTION_STATUS = "Grid Connection Status"
+STREAM_WIFI_RSSI = "WiFi Signal Strength"
+STREAM_FEED_GRID_MODE_POW_LIMIT = "Feed-in Power Limit"
+STREAM_FEED_GRID_MODE_POW_MAX = "Feed-in Power Max"
+
+# Stream AC 5000 (SN prefix "ES22", internal/App API)
+# >0 charging, <0 discharging -- opposite to STREAM_POWER_AC, hence its own name.
+STREAM_AC5000_GRID_PORT_POWER = "Grid Port Power"
+STREAM_AC5000_BATTERY_POWER = "Battery Power"
+# Currently-allowed charge power; tapers as the pack fills, not a fixed rating.
+STREAM_AC5000_CHARGE_POWER_LIMIT = "Charge Power Limit"
+STREAM_AC5000_MAX_DISCHARGE_POWER = "Max Discharge Power"
+STREAM_AC5000_BMS_BATTERY_LEVEL = "Battery Level (BMS)"
+# The raw pack scale, which reads above the app-facing level near empty.
+STREAM_AC5000_PACK_BATTERY_LEVEL = "Battery Level (pack)"
+# Off when the P1 link is down and every Power Grid reading is stale.
+STREAM_AC5000_METER_LINK = "P1 Meter Link"
+# Controls. Names follow the EcoFlow app's own wording ("net power in/out").
+STREAM_AC5000_NET_POWER_IN = "Net Power In Limit"
+STREAM_AC5000_NET_POWER_OUT = "Net Power Out Limit"
+STREAM_AC5000_AC_OUTPUT = "AC Output"
+STREAM_AC5000_XBOOST = "X-Boost"
+STREAM_AC5000_UPS = "UPS Mode"
+STREAM_AC5000_WORK_MODE = "Work Mode"
+STREAM_AC5000_WORK_MODE_OPTIONS = {"Self-powered": 0, "Intelligent": 1, "Scheduled": 2}
 
 ACCU_CHARGE_CAP = "Cumulative Capacity Charge (mAh)"
 ACCU_CHARGE_ENERGY = "Cumulative Energy Charge (Wh)"
@@ -423,6 +504,9 @@ SCHEDULED_CHARGE = "Scheduled Charge"
 SCHEDULED_CHARGE_BATTERY = "Scheduled Charge Battery"
 SCHEDULED_CHARGE_BATTERY_LEVEL = "Scheduled Charge Battery Level"
 SCHEDULED_CHARGE_POWER = "Scheduled Charge Power"
+ALTERNATING_CHARGE = "Alternating Charge"
+ALTERNATING_CHARGE_BATTERY_LEVEL = "Alternating Charge Battery Level"
+ALTERNATING_CHARGE_POWER = "Alternating Charge Power"
 
 SCHEDULED_CHARGE_BATTERY_OPTIONS = {
     "Battery 1": [1, 0],
@@ -499,3 +583,20 @@ EVAPORATOR_TEMP = "Evaporator Temp"
 SCREEN_BRIGHTNESS = "Screen Brightness"
 AUTO_DRAINAGE = "Auto Drain"
 AUTO_OFF_TIMEOUT = "Auto-Off Timeout"
+
+# River 3 extras
+LED_MODE = "LED Mode"
+LED_MODE_OPTIONS = {"Off": 0, "Dim": 1, "Bright": 2, "SOS": 3}
+CALENDAR_SOH = "Calendar State of Health"
+CYCLE_SOH = "Cycle State of Health"
+CELL_VOLT_MIN = "Cell Voltage Min"
+CELL_VOLT_MAX = "Cell Voltage Max"
+CELL_VOLT_DIFF = "Cell Voltage Difference"
+BATTERY_PACK_VOLT = "Battery Pack Volts"
+AC_OUT_FREQ = "AC Out Frequency"
+AC_OUT_POWER_LIMIT = "AC Output Power Limit"
+QUIET_CHARGING_POWER = "Quiet Charging Power"
+BMS_MOSFET_TEMP = "BMS MOSFET Temperature"
+FAN_LEVEL = "Fan Level"
+BATTERY_FULL_CAPACITY = "Battery Full Capacity"
+BATTERY_REMAIN_CAPACITY = "Battery Remaining Capacity"

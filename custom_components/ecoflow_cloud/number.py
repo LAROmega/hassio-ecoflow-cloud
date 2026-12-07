@@ -1,7 +1,8 @@
-from homeassistant.components.number.const import NumberDeviceClass
-from typing import Any, Callable
+from collections.abc import Callable
+from typing import Any
 
 from homeassistant.components.number import NumberMode
+from homeassistant.components.number.const import NumberDeviceClass
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import PERCENTAGE, UnitOfPower, UnitOfTemperature
 from homeassistant.core import HomeAssistant
@@ -15,7 +16,7 @@ from .entities import BaseNumberEntity
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_entities: AddEntitiesCallback):
     client: EcoflowApiClient = hass.data[ECOFLOW_DOMAIN][entry.entry_id]
-    for sn, device in client.devices.items():
+    for device in client.devices.values():
         async_add_entities(device.numbers(client))
 
 
@@ -123,7 +124,9 @@ class BatteryBackupLevel(MinMaxLevelEntity):
         min_key: str,
         max_key: str,
         gap_min: int,
-        command: Callable[[int], dict[str, Any]] | None,
+        command: Callable[[int], dict[str, Any] | Message]
+        | Callable[[int, dict[str, Any]], dict[str, Any] | Message]
+        | None,
     ):
         super().__init__(client, device, mqtt_key, title, min_value, max_value, command)
         self._min_key = min_key
@@ -162,4 +165,5 @@ class MaxWattsEntity(LevelEntity):
 
 
 class SetTempEntity(ValueUpdateEntity):
+    _attr_device_class = NumberDeviceClass.TEMPERATURE
     _attr_native_unit_of_measurement = UnitOfTemperature.CELSIUS
